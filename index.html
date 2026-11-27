@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CiberPago - Ciber con Solana</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, sans-serif; background: #0f172a; color: #e2e8f0; }
+  header { background: linear-gradient(90deg, #0369a1, #6d28d9); padding: 18px 16px; }
+  header h1 { margin: 0; font-size: 1.4rem; }
+  main { display: grid; gap: 16px; padding: 16px; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+  section { background: #1e293b; border-radius: 14px; padding: 16px; min-width: 0; }
+  h2 { margin-top: 0; font-size: 1.1rem; }
+  input, button { font: inherit; padding: 9px; border-radius: 8px; border: 1px solid #475569; }
+  input { width: 100%; margin: 4px 0 10px; background: #0f172a; color: #e2e8f0; }
+  button { background: #0284c7; color: #fff; border: 0; cursor: pointer; }
+  button.sec { background: #334155; }
+  button:disabled { opacity: .4; cursor: not-allowed; }
+  #equipos { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+  .pc { border: 2px solid #22c55e; border-radius: 10px; padding: 10px; text-align: center; }
+  .pc.ocupada { border-color: #f59e0b; }
+  .pc small { display: block; margin: 6px 0; min-height: 2.6em; }
+  .botones { display: flex; flex-wrap: wrap; gap: 8px; }
+  .fila { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid #334155; }
+  .total { font-size: 1.3rem; font-weight: bold; margin: 12px 0; }
+  #qr { display: flex; justify-content: center; }
+  #qr:not(:empty) { background: #fff; padding: 14px; margin: 12px 0; border-radius: 10px; }
+  #estado { font-weight: bold; overflow-wrap: anywhere; }
+  a { color: #7dd3fc; }
+</style>
+</head>
+<body>
+<header>
+  <h1>💻 CiberPago</h1>
+  <small>Pesos mexicanos (MXN) · Solana devnet, sin dinero real</small>
+</header>
+<main>
+  <section>
+    <h2>Computadoras</h2>
+    <div id="equipos"></div>
+    <p><small>Se cobra por bloques de 15 minutos (mínimo uno).</small></p>
+  </section>
+
+  <section>
+    <h2>Servicios</h2>
+    <div class="botones" id="servicios"></div>
+  </section>
+
+  <section>
+    <h2>Ticket</h2>
+    <div id="ticket"></div>
+    <div class="total" id="total"></div>
+    <div class="botones">
+      <button id="qrBoton">Cobrar con QR</button>
+      <button id="phantom">Pagar con Phantom</button>
+      <button id="cancelar" class="sec">Cancelar cobro</button>
+    </div>
+    <div id="qr"></div>
+    <p id="estado" aria-live="polite"></p>
+  </section>
+
+  <section>
+    <h2>Historial</h2>
+    <div id="historial"></div>
+  </section>
+
+  <section>
+    <h2>Configuración</h2>
+    <label>Wallet del negocio (dirección pública)
+      <input id="negocio" placeholder="Pega una dirección de devnet">
+    </label>
+    <label>Tarifa por hora en MXN (ejemplo)
+      <input id="tarifa" type="number" min="1" step="0.5" value="15">
+    </label>
+    <label>Pesos por 1 SOL (valor de ejemplo, ajústalo)
+      <input id="cambio" type="number" min="0.01" step="0.01" value="2500">
+    </label>
+  </section>
+</main>
+
+<script src="https://unpkg.com/@solana/web3.js@1.98.0/lib/index.iife.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const LAMPORTS = 1_000_000_000; // 1 SOL
+const PROGRAM_ID = ""; // Pega aquí el ID de tu programa (declare_id)
+const SERVICIOS = [ // precios de ejemplo
+  ["Impresión B/N", 2], ["Impresión a color", 8], ["Copia", 1], ["Escaneo", 5]
+];
+const pesos = n => new Intl.NumberFormat("es-MX", { style: "currency", currency: "MXN" }).format(n);
+const aSOL = l => (l / LAMPORTS).toFixed(9).replace(/\.?0+$/, "");
+
+function leer(clave, defecto) {
+  try { return JSON.parse(localStorage.getItem("ciber_" + clave)) ?? defecto; } catch { return defecto; }
+}
+function guardar(clave, valor) {
+  try { localStorage.setItem("ciber_" + clave, JSON.stringify(valor)); } catch {}
+}
+
+let sesiones = leer("sesiones", {}); // número de PC -> hora de inicio
+let ticket = leer("ticket", []);
+let ventas = leer("ventas", []);
+let pendiente = null;
+let conexion = null;
+
+for (const [id, defecto] of [["negocio", ""], ["tarifa", 15], ["cambio", 2500]]) {
+  $(id).value = leer(id, defecto);
+  $(id).onchange = () => { guardar(id, $(id).value.trim()); pintar(); };
+}
+
+const totalMXN = () => ticket.reduce((s, t) => s + Math.round(t.precio * 100), 0) / 100;
+const minutos = n => Math.floor((Date.now() - sesiones[n]) / 60000);
+const costoTiempo = n => {
+  const bloques = Math.max(1, Math.ceil((Date.now() - sesiones[n]) / 900000));
+  return Math.round(bloques * Number($("tarifa").value) / 4 * 100) / 100;
+};
+
+function boton(texto, accion, clase = "") {
+  const b = document.createElement("button");
+  b.textContent = texto;
+  b.className = clase;
+  b.onclick = accion;
+  b.disabled = pendiente !== null;
+  return b;
+}
+function fila(texto, extra) {
+  const div = document.createElement("div");
+  div.className = "fila";
+  const span = document.createElement("span");
+  span.textContent = texto;
+  div.append(span);
+  if (extra) div.append(extra);
+  return div;
+}
+function guardarTodo() {
+  guardar("sesiones", sesiones);
+  guardar("ticket", ticket);
+  pintar();
+}
+
+function actualizarRelojes() {
+  for (const n in sesiones)
+    $("reloj" + n).textContent = `${minutos(n)} min · ${pesos(costoTiempo(n))}`;
+}
+
+function pintar() {
+  $("equipos").replaceChildren(...[1, 2, 3, 4, 5, 6].map(n => {
+    const ocupada = n in sesiones;
+    const div = document.createElement("div");
+    div.className = ocupada ? "pc ocupada" : "pc";
+    const titulo = document.createElement("strong");
+    titulo.textContent = "PC " + n;
+    const reloj = document.createElement("small");
+    reloj.id = "reloj" + n;
+    reloj.textContent = "Libre";
+    div.append(titulo, reloj, ocupada
+      ? boton("Terminar", () => {
+          ticket.push({ nombre: `PC ${n} (${minutos(n)} min)`, precio: costoTiempo(n) });
+          delete sesiones[n];
+          guardarTodo();
+        })
+      : boton("Iniciar", () => { sesiones[n] = Date.now(); guardarTodo(); }, "sec"));
+    return div;
+  }));
+  actualizarRelojes();
+
+  $("servicios").replaceChildren(...SERVICIOS.map(([nombre, precio]) =>
+    boton(`${nombre} ${pesos(precio)}`, () => { ticket.push({ nombre, precio }); guardarTodo(); }, "sec")));
+
+  $("ticket").replaceChildren(...ticket.map((t, i) =>
+    fila(`${t.nombre}: ${pesos(t.precio)}`,
+      boton("Quitar", () => { ticket.splice(i, 1); guardarTodo(); }, "sec"))));
+  $("total").textContent = `Total: ${pesos(totalMXN())} MXN`;
+
+  const ocupado = pendiente !== null;
+  $("qrBoton").disabled = ocupado || totalMXN() <= 0;
+  $("phantom").disabled = $("cancelar").disabled = !ocupado;
+  $("negocio").disabled = $("tarifa").disabled = $("cambio").disabled = ocupado;
+
+  $("historial").replaceChildren(...ventas.slice().reverse().map(v => {
+    const a = document.createElement("a");
+    a.href = `https://explorer.solana.com/tx/${v.firma}?cluster=devnet`;
+    a.target = "_blank";
+    a.textContent = "Ver";
+    return fila(`${v.fecha} · ${v.detalle} · ${pesos(v.mxn)}`, a);
+  }));
+}
+
+// 1. Prepara el cobro y muestra el QR de Solana Pay
+$("qrBoton").onclick = () => {
+  if (!window.solanaWeb3 || !window.QRCode) {
+    $("estado").textContent = "No cargaron las librerías. Revisa tu internet.";
+    return;
+  }
+  const mxn = totalMXN();
+  const lamports = Math.round(mxn / Number($("cambio").value) * LAMPORTS);
+  if (!Number.isFinite(lamports) || lamports <= 0) {
+    $("estado").textContent = "Revisa el tipo de cambio.";
+    return;
+  }
+  let destino;
+  try {
+    destino = new solanaWeb3.PublicKey($("negocio").value.trim());
+  } catch {
+    $("estado").textContent = "En Configuración, escribe una dirección de wallet válida.";
+    return;
+  }
+  conexion ??= new solanaWeb3.Connection(solanaWeb3.clusterApiUrl("devnet"), "confirmed");
+  // La referencia es una llave única que identifica este ticket
+  const referencia = solanaWeb3.Keypair.generate().publicKey;
+  pendiente = { destino, referencia, lamports, mxn };
+
+  const url = `solana:${destino.toBase58()}?amount=${aSOL(lamports)}` +
+    `&reference=${referencia.toBase58()}&label=CiberPago&message=Ticket`;
+  $("qr").replaceChildren();
+  new QRCode($("qr"), { text: url, width: 220, height: 220 });
+  $("estado").textContent = `Esperando el pago de ${pesos(mxn)} (${aSOL(lamports)} SOL)...`;
+  pintar();
+  verificar(pendiente);
+};
+
+// Instrucción "cobrar" del programa programa/lib.rs
+function instruccionCobrar(cliente, c) {
+  const datos = new Uint8Array(24);
+  datos.set([99, 103, 6, 178, 41, 159, 23, 205]); // identificador de Anchor para "cobrar"
+  const vista = new DataView(datos.buffer);
+  vista.setBigUint64(8, BigInt(c.lamports), true);
+  vista.setBigUint64(16, BigInt(Math.round(c.mxn * 100)), true);
+  return new solanaWeb3.TransactionInstruction({
+    programId: new solanaWeb3.PublicKey(PROGRAM_ID),
+    keys: [
+      { pubkey: cliente, isSigner: true, isWritable: true },
+      { pubkey: c.destino, isSigner: false, isWritable: true },
+      { pubkey: solanaWeb3.SystemProgram.programId, isSigner: false, isWritable: false }
+    ],
+    data: datos
+  });
+}
+
+// 2. Alternativa: pagar desde la extensión Phantom
+$("phantom").onclick = async () => {
+  const actual = pendiente;
+  const wallet = window.phantom?.solana;
+  if (!wallet) {
+    $("estado").textContent = "No se detectó Phantom en este navegador.";
+    return;
+  }
+  try {
+    $("phantom").disabled = true;
+    const { publicKey } = await wallet.connect();
+    // Con PROGRAM_ID se usa tu programa; sin él, una transferencia directa
+    const instruccion = PROGRAM_ID
+      ? instruccionCobrar(publicKey, actual)
+      : solanaWeb3.SystemProgram.transfer({
+          fromPubkey: publicKey, toPubkey: actual.destino, lamports: actual.lamports
+        });
+    instruccion.keys.push({ pubkey: actual.referencia, isSigner: false, isWritable: false });
+    const tx = new solanaWeb3.Transaction().add(instruccion);
+    tx.feePayer = publicKey;
+    tx.recentBlockhash = (await conexion.getLatestBlockhash()).blockhash;
+    if (pendiente !== actual) return;
+    await wallet.signAndSendTransaction(tx);
+    if (pendiente === actual) $("estado").textContent = "Pago enviado, confirmando...";
+  } catch (err) {
+    if (pendiente === actual) {
+      $("estado").textContent = "No se pudo pagar: " + err.message;
+      $("phantom").disabled = false;
+    }
+  }
+};
+
+// 3. Busca la transacción en la blockchain y comprueba el monto
+async function verificar(actual) {
+  if (pendiente !== actual) return;
+  try {
+    const firmas = await conexion.getSignaturesForAddress(actual.referencia, {}, "confirmed");
+    for (const { signature, err } of firmas) {
+      if (err) continue;
+      const tx = await conexion.getParsedTransaction(signature,
+        { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+      if (!tx || tx.meta.err) continue;
+      const i = tx.transaction.message.accountKeys.findIndex(
+        k => k.pubkey.toBase58() === actual.destino.toBase58());
+      if (i >= 0 && tx.meta.postBalances[i] - tx.meta.preBalances[i] >= actual.lamports) {
+        if (pendiente !== actual) return;
+        ventas.push({
+          fecha: new Date().toLocaleString("es-MX", { timeZone: "America/Mexico_City" }),
+          detalle: ticket.map(t => t.nombre).join(", "), mxn: actual.mxn, firma: signature
+        });
+        guardar("ventas", ventas);
+        pendiente = null;
+        ticket = [];
+        $("qr").replaceChildren();
+        $("estado").textContent = "✅ Pago confirmado.";
+        guardarTodo();
+        return;
+      }
+    }
+  } catch (e) {
+    console.warn("Reintentando verificación:", e.message);
+  }
+  setTimeout(() => verificar(actual), 4000);
+}
+
+$("cancelar").onclick = () => {
+  if (!confirm("¿Cancelar el cobro? Si ya se pagó, no quedará registrado.")) return;
+  pendiente = null;
+  $("qr").replaceChildren();
+  $("estado").textContent = "";
+  pintar();
+};
+
+pintar();
+setInterval(actualizarRelojes, 1000);
+</script>
+</body>
+</html>
